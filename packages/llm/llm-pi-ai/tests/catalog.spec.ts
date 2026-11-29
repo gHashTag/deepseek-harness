@@ -372,14 +372,14 @@ describe('hand-declared providers', () => {
     expect(streamSimple).toHaveBeenCalledOnce()
   })
 
-  it('leaves an unauthenticated route to its protocol rather than inventing a credential', async () => {
+  it('sends a loopback keyless OpenAI route with a non-secret Authorization placeholder', async () => {
     const server = await mockServer([{ events: textEvents }])
     // Naming no credential is the deliberately unauthenticated posture — a
     // named reference that resolved to nothing would have failed with
-    // MISSING_CREDENTIAL long before this point. The route resolves as
-    // configured and the protocol decides: pi-ai's OpenAI-compatible
-    // implementation wants a key or an Authorization header of its own, and
-    // says so instead of the harness guessing a placeholder.
+    // MISSING_CREDENTIAL long before this point. pi-ai's OpenAI-compatible
+    // client refuses to fetch without a key or an Authorization header, so a
+    // loopback route that allows anonymous access is given a non-secret
+    // placeholder. An explicit profile header still wins.
     const ctx = await harness({
       providers: {
         'local-llm': {
@@ -391,11 +391,27 @@ describe('hand-declared providers', () => {
     })
 
     const result = await assemble(ctx, { provider: 'local-llm', model: 'qwen3', messages: [] })
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(server.requests).toHaveLength(1)
+    expect(server.headers[0]?.authorization).toBe('Bearer local')
+  })
+
+  it('leaves a non-loopback keyless route to the protocol instead of inventing a credential', async () => {
+    const ctx = await harness({
+      providers: {
+        'local-llm': {
+          api: 'openai-completions',
+          baseURL: 'https://example.invalid/v1',
+          models: [{ id: 'qwen3', contextWindow: 32_768, maxTokens: 2048 }],
+        },
+      },
+    })
+
+    const result = await assemble(ctx, { provider: 'local-llm', model: 'qwen3', messages: [] })
     expect(result.finish).toMatchObject({
       kind: 'error',
       failure: { message: 'No API key for provider: local-llm' },
     })
-    expect(server.requests).toHaveLength(0)
   })
 
   it('authenticates an unauthenticated route through a configured header', async () => {

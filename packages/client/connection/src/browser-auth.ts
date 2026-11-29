@@ -44,7 +44,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function encodeBase64Url(value: Uint8Array): string {
+export function encodeBase64Url(value: Uint8Array): string {
   return Buffer.from(value).toString('base64')
     .replaceAll('+', '-')
     .replaceAll('/', '_')
@@ -66,7 +66,7 @@ function processLaunchToken(owner: object): string {
   return created
 }
 
-function header(
+export function header(
   headers: ConnectionTrustRequest['headers'],
   name: string,
 ): string | undefined {
@@ -76,7 +76,7 @@ function header(
 }
 
 /** Protocol-scoped cookie audience; HTTP retains its existing authority-only spelling. */
-function requestAudience(headers: ConnectionTrustRequest['headers'], secure: boolean): string | undefined {
+export function requestAudience(headers: ConnectionTrustRequest['headers'], secure: boolean): string | undefined {
   const host = header(headers, 'host')
   if (host === undefined) return undefined
   try {

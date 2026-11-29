@@ -8,7 +8,9 @@
  * service until the Session is disposed. Outside a git repository, or without
  * git, the summary lists file-tool edits only.
  */
+import { readdir, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -55,6 +57,26 @@ export const Config: z<Config> = z.object({
   maxFileBytes: z.number().default(2 * 1024 * 1024),
   diffTimeoutMs: z.number().default(100),
 })
+
+/** Orphaned scratch dirs older than this are removed by the sweep. */
+const ORPHAN_AGE_MS = 6 * 60 * 60 * 1000
+/** How often the sweep runs after the one at startup. */
+const SWEEP_INTERVAL_MS = 30 * 60 * 1000
+/** mkdtemp('dsh-workspace-changes-') appends six random chars; match only the recorder's own dirs. */
+const SCRATCH_NAME = /^dsh-workspace-changes-[A-Za-z0-9]{6}$/
+
+/** Best-effort recursive byte count of a directory, for the sweep's log line. */
+async function dirSize(dir: string): Promise<number> {
+  let total = 0
+  for (const name of await readdir(dir).catch(() => [] as string[])) {
+    const path = join(dir, name)
+    const st = await stat(path).catch(() => null)
+    if (st === null) continue
+    if (st.isDirectory()) total += await dirSize(path)
+    else if (st.isFile()) total += st.size
+  }
+  return total
+}
 
 function eligible(session: Session): string | undefined {
   const { cwd, origin, delegationDepth } = session.header
@@ -109,6 +131,44 @@ export function apply(ctx: Context, config: Config): void {
     byId.delete(session.id)
     return recorder?.dispose() ?? Promise.resolve()
   }
+  /**
+   * Remove scratch dirs left behind by a host that was killed or by Sessions
+   * whose `dispose()` never ran. Live recorders are skipped by their resolved
+   * scratch path, and the age threshold protects any dir still being written.
+   */
+  const sweepOrphans = async (): Promise<void> => {
+    const live = new Set<string>()
+    for (const recorder of recorders.values()) {
+      const pending = recorder.scratchPath()
+      if (pending === undefined) continue
+      try { live.add(await pending) } catch { /* disposed mid-read */ }
+    }
+    let removed = 0
+    let reclaimed = 0
+    try {
+      for (const name of await readdir(tmpdir())) {
+        if (!SCRATCH_NAME.test(name)) continue
+        const dir = join(tmpdir(), name)
+        if (live.has(dir)) continue
+        const st = await stat(dir).catch(() => null)
+        if (st === null || !st.isDirectory()) continue
+        if (Date.now() - st.mtimeMs < ORPHAN_AGE_MS) continue
+        const size = await dirSize(dir)
+        await rm(dir, { recursive: true, force: true }).catch(() => {})
+        removed += 1
+        reclaimed += size
+      }
+    } catch (error: unknown) {
+      ctx.logger.warn(`workspace-changes: orphan sweep failed: ${String(error)}`)
+    }
+    if (removed > 0) {
+      ctx.logger.info(`workspace-changes: swept ${removed} orphaned scratch dir(s), reclaimed ${reclaimed} bytes`)
+    }
+  }
+  void sweepOrphans()
+  const sweepTimer = setInterval(() => { void sweepOrphans() }, SWEEP_INTERVAL_MS)
+  if (typeof sweepTimer.unref === 'function') sweepTimer.unref()
+  ctx.effect(() => () => clearInterval(sweepTimer))
   ctx.effect(() => async () => {
     lifetime.abort()
     await Promise.all([...recorders.keys()].map(forget))

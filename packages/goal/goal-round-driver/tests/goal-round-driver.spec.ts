@@ -255,6 +255,38 @@ describe('same-session goal driving', () => {
     expect(test.adapter.requests).toHaveLength(1)
   })
 
+  it.each([
+    ['503 "deepseek unfunded"', 'provider-unfunded'],
+    ['503 {"error":"ladder exhausted","refusals":[]}', 'provider-exhausted'],
+    ['pi-ai stream idle timeout after 300000ms', 'stream-idle-timeout'],
+  ] as const)('blocks with a clear reason when the provider answers %s', async (message, code) => {
+    const test = await harness([new LlmError(message, 'SERVER')])
+    test.ctx.goals.create(test.agent, { objective: 'stop on a refused provider', maxGoalRounds: 8 })
+
+    const goal = await waitForGoal(test.ctx, test.agent, current => current?.phase === 'blocked')
+
+    expect(goal?.blockedReason).toMatchObject({ code })
+    expect(goal?.blockedReason?.message).toContain(message)
+    expect(goal).toMatchObject({ roundsStarted: 1, activation: 'disarmed' })
+    expect(test.adapter.requests).toHaveLength(1)
+  })
+
+  it('blocks after three rounds repeat the same answer', async () => {
+    const test = await harness([
+      textResponse('Hold (goal round 1): 00:03 - mail window 01:39-03:39 is not open.'),
+      textResponse('Hold (goal round 2): 00:05 - mail window 01:39-03:39 is not open.'),
+      textResponse('Hold (goal round 3): 00:12 - mail window 01:39-03:39 is not open. All safe work is done; the call sheet is ready.'),
+    ])
+    test.ctx.goals.create(test.agent, { objective: 'wait for the mail window', maxGoalRounds: 8 })
+
+    const goal = await waitForGoal(test.ctx, test.agent, current => current?.phase === 'blocked')
+
+    expect(goal?.blockedReason?.code).toBe('stalled')
+    expect(goal?.blockedReason?.message).toContain('3 consecutive rounds made no progress')
+    expect(goal?.roundsStarted).toBe(3)
+    expect(test.adapter.requests).toHaveLength(3)
+  })
+
   it('maps a downstream step rejection to blocked without entering the round', async () => {
     const test = await harness([])
     test.ctx.on('agent/pre-step', ({ messages }, next) => messages[0]?.source.kind === 'goal'

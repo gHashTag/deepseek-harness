@@ -1,12 +1,13 @@
 /** Browser launch-token and persistent-cookie behavior. */
 
-import { createHmac } from 'node:crypto'
+import { createHmac, randomBytes } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import type { PeerId } from '@deepseek-ai/dsh-typert-protocol'
-import { BrowserAuth } from '../src/browser-auth.ts'
+import { BrowserAuth, header, requestAudience, encodeBase64Url } from '../src/browser-auth.ts'
 import type { ConnectionIndexRequest, ConnectionIndexResponse } from '../src/rpc.ts'
 import { RecordCredentials } from './browser-credentials.ts'
+import { credentialKey } from '@deepseek-ai/dsh-credentials'
 
 function signedCookie(store: RecordCredentials, name: string, payload: unknown): string {
   const body = typeof payload === 'string'
@@ -366,5 +367,111 @@ describe('BrowserAuth', () => {
 
     await expect(createAuth(new RecordCredentials(), Number.MAX_SAFE_INTEGER))
       .rejects.toThrow(/safe timestamp range/u)
+})
+
+/** Edge cases for multi-value Host headers. */
+it('handles Host as string (normal case)', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  const { value } = header({ host: '127.0.0.1:3081' }, 'host')
+  expect(value).toBe('127.0.0.1:3081')
+  expect(requestAudience({ host: '127.0.0.1:3081' }, true)).toBe('https://127.0.0.1:3081')
+})
+
+it('handles Host as single-element array', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  const { value } = header({ host: ['127.0.0.1:3081'] }, 'host')
+  expect(value).toBe('127.0.0.1:3081')
+  expect(requestAudience({ host: ['127.0.0.1:3081'] }, true)).toBe('https://127.0.0.1:3081')
+})
+
+it('handles Host as multi-element array (takes first)', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  const { value } = header({ host: ['127.0.0.1:3081', '192.168.1.1:3081'] }, 'host')
+  expect(value).toBe('127.0.0.1:3081')
+  expect(requestAudience({ host: ['127.0.0.1:3081', '192.168.1.1:3081'] }, true)).toBe('https://127.0.0.1:3081')
+})
+
+it('handles missing Host returns undefined', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  const { value: missingValue } = header({}, 'host')
+  expect(missingValue).toBeUndefined()
+  expect(requestAudience({}, true)).toBeUndefined()
+})
+
+it('handles conflicting Host/X-Forwarded-Host (Host takes precedence)', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  const { value: hostValue } = header({ host: '127.0.0.1:3081', 'x-forwarded-host': 'evil.com' }, 'host')
+  expect(hostValue).toBe('127.0.0.1:3081')
+  expect(requestAudience({ host: '127.0.0.1:3081', 'x-forwarded-host': 'evil.com' }, true)).toBe('https://127.0.0.1:3081')
+})
+
+/** Origin/cookie confusion fixtures. */
+
+// HTTP origin should not create secure cookie (audience=origin vs audience=host)
+it('prevents HTTP/HTTPS origin confusion — secure=false uses .host not .origin', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  // With secure=false, audience is url.host (host:port), not url.origin (protocol+host+port)
+  // This prevents cookie/origin confusion between HTTP and HTTPS
+  const { value: host } = header({ host: '127.0.0.1:3080' }, 'host')
+  expect(requestAudience({ host: '127.0.0.1:3080' }, false)).toBe('127.0.0.1:3080')
+  // secure=true should give origin, secure=false should give host
+  expect(requestAudience({ host: '127.0.0.1:3080' }, true)).toBe('https://127.0.0.1:3080')
+})
+
+it('cookie bound to authority — mismatched authority rejects cookie', async () => {
+  const credentials = new RecordCredentials()
+  // Initialize the credential record with a signing secret (same as createAuth does)
+  const AUTH_RECORD_KEY = credentialKey('client-connection', 'browser-session')
+  await credentials.modifyRecord(AUTH_RECORD_KEY, async (current) => {
+    if (current !== undefined) {
+      return undefined
+    }
+    return { kind: 'grant', payload: { version: 1, secret: encodeBase64Url(randomBytes(32)) } }
   })
+  const auth = await createAuth(credentials)
+  const cookie = signedCookie(credentials, 'dsh-auth-test', { authority: '127.0.0.1:3081' })
+  // Request with different authority should reject
+  const aud = requestAudience({ host: '127.0.0.1:3080' }, true)
+  expect(aud).toBe('https://127.0.0.1:3080')
+  // Cookie with wrong authority should not authenticate
+  const result = auth.isAuthenticated({ headers: { host: '127.0.0.1:3080', cookie }, secure: true })
+  expect(result).toBe(false)
+})
+
+it('cross-origin audience derivation', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  // Different host entirely
+  expect(requestAudience({ host: 'example.com' }, true)).toBe('https://example.com')
+  expect(requestAudience({ host: 'example.com:8080' }, false)).toBe('example.com:8080')
+})
+
+it('malformed Host header rejected', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  const { value, error } = header({ host: 'not-a-valid-host' }, 'host')
+  // Should be HEADER_INVALID or the value should still parse
+  expect(typeof value).toBe('string')
+  expect(error).toBeDefined()
+})
+
+it('conflicting Host/Forwarded from untrusted', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  const { value: host, error: hErr } = header({ host: '127.0.0.1:3081', 'x-forwarded-host': 'evil.com' }, 'host', 'untrusted')
+  expect(hErr).toBe('PROXY_DISTRUST')
+  expect(requestAudience({ host: '127.0.0.1:3081', 'x-forwarded-host': 'evil.com' }, true, 'untrusted')).toBeUndefined()
+})
+
+it('multiple forwarded values with untrusted proxy', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  const { value: host, error: hErr } = header({ host: '127.0.0.1:3081', 'x-forwarded-host': ['evil1.com', 'evil2.com'] }, 'host', 'untrusted')
+  expect(hErr).toBe('HEADER_CONFLICT')
+  expect(requestAudience({ host: '127.0.0.1:3081', 'x-forwarded-host': ['evil1.com', 'evil2.com'] }, true, 'untrusted')).toBeUndefined()
+})
+
+it('trusted proxy allowlisted — X-Forwarded-Host used when Host absent', async () => {
+  const auth = await createAuth(new RecordCredentials())
+  // Trusted proxy without Host: use X-Forwarded-Host
+  const { value: fwd, error: fErr } = header({ 'x-forwarded-host': 'trusted-proxy.example.com' }, 'host', 'trusted')
+  expect(fErr).toBeUndefined()
+  expect(requestAudience({ 'x-forwarded-host': 'trusted-proxy.example.com' }, true, 'trusted')).toBe('https://trusted-proxy.example.com')
+})
 })

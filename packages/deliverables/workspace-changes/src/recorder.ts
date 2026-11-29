@@ -271,6 +271,11 @@ export class TurnRecorder {
     return this.scratch
   }
 
+  /** This Session's scratch directory promise, for the plugin's orphan sweep; undefined until first use. */
+  scratchPath(): Promise<string> | undefined {
+    return this.scratch
+  }
+
   /** The repository enclosing the working directory, located once; null keeps retrying each turn. */
   private async locate(cwd: string, signal: AbortSignal): Promise<Repository | null> {
     if (this.repository !== null) return this.repository

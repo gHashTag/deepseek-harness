@@ -44,6 +44,60 @@ interface DriverState {
   requested: boolean
   run: Promise<void> | undefined
   stopping: boolean
+  /** Latest non-empty assistant text produced by the live goal round. */
+  roundText: string | undefined
+  /** Signature of the last completed goal round's answer. */
+  lastSignature: string | undefined
+  /** Consecutive completed goal rounds whose answers repeated. */
+  repeatedRounds: number
+  /** Failure decided inside a session event, committed after its publish returns. */
+  pendingBlock: { readonly revision: number; readonly reason: { code: string; message: string } } | undefined
+}
+
+/** Consecutive repeated answers that stop automatic continuation. */
+const REPEATED_ROUND_LIMIT = 2
+
+/**
+ * Compare two round answers without clock times or round counters. The prefix
+ * is short on purpose: "Hold (goal round 80): 00:05 - window ... not open"
+ * differs from its neighbours only after the shared opening that names the wait.
+ * @param text - final assistant text of one goal round.
+ * @returns whitespace-collapsed, digit-free opening used for equality.
+ */
+function roundSignature(text: string): string {
+  return text.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 48)
+}
+
+/**
+ * Classify a terminal round failure that must stop automation with its reason.
+ * @param error - failure carried by the round's turn/end event.
+ * @returns a durable blocker, or undefined when ordinary disarming applies.
+ */
+function fatalRoundFailure(error: unknown): { code: string; message: string } | undefined {
+  const text = error instanceof Error
+    ? error.message
+    : typeof error === 'object' && error !== null && typeof (error as { message?: unknown }).message === 'string'
+      ? (error as { message: string }).message
+      : String(error)
+  if (/unfunded/i.test(text)) {
+    return {
+      code: 'provider-unfunded',
+      message: `Goal round failed: ${text}. The provider rung is not funded, so automatic continuation stopped.`,
+    }
+  }
+  if (/ladder exhausted/i.test(text)) {
+    return {
+      code: 'provider-exhausted',
+      message: `Goal round failed: ${text}. Every configured provider rung refused, so automatic continuation stopped.`,
+    }
+  }
+  if (/stream idle timeout/i.test(text)) {
+    return {
+      code: 'stream-idle-timeout',
+      message: `Goal round failed: ${text}. No model output arrived within the idle limit, so automatic continuation stopped.`,
+    }
+  }
+  return undefined
 }
 
 /** Whether a source identifies an automatic, positive-numbered goal round. */
@@ -91,6 +145,10 @@ export function apply(ctx: Context): void {
       requested: false,
       run: undefined,
       stopping: false,
+      roundText: undefined,
+      lastSignature: undefined,
+      repeatedRounds: 0,
+      pendingBlock: undefined,
     }
     states.set(agent, state)
     return state
@@ -146,6 +204,19 @@ export function apply(ctx: Context): void {
   async function drive(state: DriverState): Promise<void> {
     const { agent } = state
     if (!readyToDrive(state)) return
+
+    // A session event cannot append a goal change while its own publish is
+    // still running, so a failure decided there is committed here, at idle,
+    // and only onto the exact revision that failed.
+    const pendingBlock = state.pendingBlock
+    if (pendingBlock !== undefined) {
+      state.pendingBlock = undefined
+      const goal = currentGoal(state)
+      if (goal !== undefined && goal.phase === 'active' && goal.revision === pendingBlock.revision) {
+        ctx.goals.block(agent, goalRef(goal), pendingBlock.reason)
+      }
+      return
+    }
 
     if (state.needsCheckpoint) {
       state.needsCheckpoint = false
@@ -302,6 +373,11 @@ export function apply(ctx: Context): void {
     ctx.on('goal/changed', ({ agent, change }) => {
       const state = stateFor(agent)
       state.needsCheckpoint = true
+      // A resume or edit starts a new run: its answers are not the prior run's.
+      state.roundText = undefined
+      state.lastSignature = undefined
+      state.repeatedRounds = 0
+      state.pendingBlock = undefined
       // A host-initiated pause stops goal execution: abort the live turn so the
       // model cannot keep acting or resume in the same turn. A model-initiated
       // pause (update_goal inside its own turn) finishes normally.
@@ -345,17 +421,71 @@ export function apply(ctx: Context): void {
             state.attempt.phase = 'admitted'
           }
           return
-        case 'turn/end':
-          if (event.data.reason.kind === 'max-tokens') {
+        case 'assistant/message': {
+          if (state.attempt === undefined) return
+          const text = event.data.message.content
+            .flatMap(block => block.type === 'text' ? [block.text] : [])
+            .join('\n')
+            .trim()
+          if (text.length > 0) state.roundText = text
+          return
+        }
+        case 'turn/end': {
+          const reason = event.data.reason
+          const goal = currentGoal(state)
+          const attempt = state.attempt
+          // This turn belongs to the driver only while it still owns an
+          // admitted reservation of the exact live goal revision.
+          const owned = goal !== undefined && attempt !== undefined
+            && (attempt.phase === 'claimed' || attempt.phase === 'admitted')
+            && attempt.goalId === goal.id && attempt.revision === goal.revision
+            && goal.phase === 'active'
+          if (reason.kind === 'error' && owned) {
+            const failure = fatalRoundFailure(reason.error)
+            if (failure !== undefined) {
+              ctx.logger.warn(`goal-round-driver: round ${attempt.round} stopped on "${failure.code}" for agent "${agent.id}": ${failure.message}`)
+              state.attempt = undefined
+              state.roundText = undefined
+              state.pendingBlock = { revision: goal.revision, reason: failure }
+              requestDrive(state)
+              return
+            }
+          }
+          if (reason.kind === 'max-tokens') {
             disarm(state)
             return
           }
-          if (event.data.reason.kind !== 'aborted') return
-          if (state.attempt?.phase === 'claimed' || state.attempt?.phase === 'admitted') {
-            state.attempt.cancelled = true
+          if (reason.kind === 'aborted') {
+            if (state.attempt?.phase === 'claimed' || state.attempt?.phase === 'admitted') {
+              state.attempt.cancelled = true
+            }
+            else disarm(state)
+            return
           }
-          else disarm(state)
+          if (reason.kind !== 'completed' || !owned) return
+          const text = state.roundText
+          state.roundText = undefined
+          if (text === undefined) return
+          const signature = roundSignature(text)
+          if (signature === state.lastSignature) state.repeatedRounds += 1
+          else {
+            state.lastSignature = signature
+            state.repeatedRounds = 0
+          }
+          if (state.repeatedRounds < REPEATED_ROUND_LIMIT) return
+          const rounds = state.repeatedRounds + 1
+          state.attempt = undefined
+          state.repeatedRounds = 0
+          state.pendingBlock = {
+            revision: goal.revision,
+            reason: {
+              code: 'stalled',
+              message: `Goal round ${attempt.round} repeated the previous round's answer; ${rounds} consecutive rounds made no progress, so automatic continuation stopped.`,
+            },
+          }
+          requestDrive(state)
           return
+        }
         default:
           return
       }

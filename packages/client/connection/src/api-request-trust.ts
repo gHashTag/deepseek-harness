@@ -18,7 +18,9 @@ import type { ConnectionTrustRequest } from './rpc.ts'
 function header(headers: ConnectionTrustRequest['headers'], name: string): string | undefined {
   if (headers instanceof Headers) return headers.get(name) ?? undefined
   const value = headers[name]
-  return typeof value === 'string' ? value : undefined
+  if (typeof value === 'string') return value
+  if (Array.isArray(value) && value.length > 0) return value[0]
+  return undefined
 }
 
 /**

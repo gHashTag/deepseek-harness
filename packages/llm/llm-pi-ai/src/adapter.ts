@@ -236,6 +236,46 @@ function requestHeaderDiagnostic(error: unknown): string {
     : 'the contributing plugin threw a non-Error value; throw an Error with a safe diagnostic'
 }
 
+/**
+ * pi-ai's OpenAI-completions client throws before fetch when a route has
+ * neither an API key nor an Authorization header. A loopback server that
+ * allows anonymous access still needs that header present. The value is a
+ * non-secret placeholder; an explicit profile header is left as configured.
+ * Non-loopback keyless routes stay fail-loud so ambient catalog discovery is
+ * not replaced by a placeholder.
+ */
+const LOOPBACK_KEYLESS_AUTHORIZATION = 'Bearer local'
+
+function headerPresent(headers: Readonly<Record<string, string>>, name: string): boolean {
+  const expected = name.toLowerCase()
+  return Object.entries(headers).some(([key, value]) => key.toLowerCase() === expected && value.trim().length > 0)
+}
+
+function isLoopbackBaseUrl(baseUrl: string): boolean {
+  let url: URL
+  try {
+    url = new URL(baseUrl)
+  } catch {
+    return false
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+  const host = url.hostname.toLowerCase()
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1'
+}
+
+function keylessLoopbackHeaders(
+  headers: Record<string, string>,
+  apiKey: string | undefined,
+  protocol: string | undefined,
+  baseUrl: string,
+): Record<string, string> {
+  if (apiKey !== undefined && apiKey.length > 0) return headers
+  if (protocol !== 'openai-completions') return headers
+  if (!isLoopbackBaseUrl(baseUrl)) return headers
+  if (headerPresent(headers, 'authorization') || headerPresent(headers, 'cf-aig-authorization')) return headers
+  return { ...headers, Authorization: LOOPBACK_KEYLESS_AUTHORIZATION }
+}
+
 /** Prepare request-owned headers without allowing contributors to replace attribution. */
 function requestHeaders(
   configured: Readonly<Record<string, string>> | undefined,
@@ -266,15 +306,45 @@ function requestHeaders(
 }
 
 /**
+ * True for the terminal chunk pi-ai emits when the provider rejected the
+ * credential: an `error` finish whose failure class is AUTH. pi-ai reports
+ * HTTP failures in-band, so this chunk — not a thrown error — is where a
+ * rotation decision can see a 401/403.
+ */
+function isNvidiaAuthFinish(chunk: StreamChunk): boolean {
+  if (chunk.type !== 'finish') return false
+  return chunk.reason.kind === 'error' && chunk.reason.failure.code === 'AUTH'
+}
+
+/**
  * pi-ai-backed multi-provider adapter. Each operation reads the current
  * profiles, so a configuration change reaches the next request without a
  * restart; model descriptors come from the collection those profiles built.
  */
 export class PiAiAdapter extends LlmAdapter {
   private snapshot: PiAiSnapshot | undefined
+  /**
+   * NVIDIA credential env-var references, in rotation order. The decision this
+   * mirrors is specs/t27os/keys.t27 `rotate_pick_except`: a key that was
+   * rejected rests, the next usable key of the provider is taken, and every
+   * key of the provider is tried before the request fails.
+   */
+  private readonly nvidiaKeyEnvVars = ['NVIDIA_API_KEY_1', 'NVIDIA_API_KEY_2', 'NVIDIA_API_KEY_3', 'NVIDIA_API_KEY_4', 'NVIDIA_API_KEY_5']
+  /** NVIDIA keys this process has seen reject with AUTH; they rest until restart. */
+  private readonly nvidiaKeysAtRest = new Set<string>()
 
   constructor(private readonly config: PiAiAdapterOptions) {
     super()
+  }
+
+  /** The first NVIDIA key that is not at rest and is present in the environment. */
+  private nvidiaKey(): { env: string; value: string } | undefined {
+    for (const env of this.nvidiaKeyEnvVars) {
+      if (this.nvidiaKeysAtRest.has(env)) continue
+      const value = process.env[env]
+      if (value !== undefined && value.length > 0) return { env, value }
+    }
+    return undefined
   }
 
   override imageRequestTarget(provider: string, model: string, image: ImageAttachmentRef) {
@@ -398,6 +468,7 @@ export class PiAiAdapter extends LlmAdapter {
   private async * streamWithSnapshot(
     options: GenerateOptions,
     snapshot: PiAiSnapshot,
+    _nvidiaKeyRetry = 0,
   ): AsyncIterable<StreamChunk> {
     if (options.stop !== undefined) {
       throw new LlmError('llm-pi-ai does not support GenerateOptions.stop', 'UNSUPPORTED_OPTION')
@@ -423,7 +494,21 @@ export class PiAiAdapter extends LlmAdapter {
       model,
       options.reasoningEffort ?? profile.reasoning,
     )
-    const apiKey = await this.config.resolveApiKey(options.provider, profile)
+    // NVIDIA key rotation: read directly from env vars so a key that the
+    // provider rejects can be replaced mid-request. Other providers use the
+    // configured resolveApiKey.
+    let apiKey: string | undefined
+    let nvidiaKeyEnv: string | undefined
+    if (options.provider === 'nvidia') {
+      const key = this.nvidiaKey()
+      if (key === undefined) {
+        throw new LlmError(`pi-ai provider "nvidia" has no usable credential in ${this.nvidiaKeyEnvVars.join(', ')}`, 'MISSING_CREDENTIAL')
+      }
+      nvidiaKeyEnv = key.env
+      apiKey = key.value
+    } else {
+      apiKey = await this.config.resolveApiKey(options.provider, profile)
+    }
 
     const consumer = new AbortController()
     const upstream = options.signal === undefined
@@ -455,16 +540,23 @@ export class PiAiAdapter extends LlmAdapter {
             maxBytes: profile.requestImageMaxBytes,
           },
         }, onReplayDegrade, updates.systemPromptUpdate === 'in-history')
+      console.log('[llm-pi-ai] streamSimple invoked', { provider: options.provider, modelId: model.id, baseUrl: model.baseUrl, apiKeyPresent: !!apiKey })
       const events = snapshot.models.streamSimple(model, context, {
         ...profileOptions(profile, reasoning, apiKey),
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
         signal: watchdog.signal,
-        headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders),
+        headers: keylessLoopbackHeaders(
+          requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders),
+          apiKey,
+          profile.api,
+          model.baseUrl,
+        ),
       })
       const iterator = toStreamChunks(events, model.contextWindow, options.signal, model.id)[Symbol.asyncIterator]()
       let exhausted = false
+      let emittedContent = false
       try {
         while (true) {
           const result = await watchdog.next(iterator)
@@ -472,7 +564,31 @@ export class PiAiAdapter extends LlmAdapter {
             exhausted = true
             return
           }
-          yield result.value
+          const chunk = result.value
+          // pi-ai delivers an HTTP rejection as a terminal `error` event, never
+          // as a thrown value (src/stream.ts), so the rotation decision reads
+          // the finish chunk. Only a request that produced no content is
+          // retried: once text is out, a second attempt would duplicate it.
+          if (
+            !emittedContent
+            && nvidiaKeyEnv !== undefined
+            && _nvidiaKeyRetry < this.nvidiaKeyEnvVars.length
+            && isNvidiaAuthFinish(chunk)
+          ) {
+            this.nvidiaKeysAtRest.add(nvidiaKeyEnv)
+            const next = this.nvidiaKey()
+            if (next !== undefined) {
+              console.error('[llm-pi-ai] nvidia key rotated', { from: nvidiaKeyEnv, to: next.env, reason: 'AUTH' })
+              consumer.abort('nvidia key rotation')
+              /* v8 ignore next -- the detached drain only rejects while unwinding an abandoned stream. */
+              void iterator.return(undefined).catch(() => {})
+              exhausted = true
+              yield* this.streamWithSnapshot(options, snapshot, _nvidiaKeyRetry + 1)
+              return
+            }
+          }
+          if (chunk.type !== 'usage') emittedContent = true
+          yield chunk
         }
       } finally {
         if (!exhausted) {
@@ -484,6 +600,7 @@ export class PiAiAdapter extends LlmAdapter {
         }
       }
     } catch (error: unknown) {
+      console.error('[llm-pi-ai] streamSimple error', { provider: options.provider, modelId: model.id, baseUrl: model.baseUrl, errorMessage: error instanceof Error ? error.message : String(error), errorStack: error instanceof Error ? error.stack : undefined })
       if (timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') !== undefined) {
         throw new LlmError(`pi-ai stream idle timeout after ${streamIdleTimeoutMs}ms`, 'TIMEOUT', { cause: error })
       }

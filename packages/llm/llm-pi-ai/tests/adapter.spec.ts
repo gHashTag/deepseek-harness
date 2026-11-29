@@ -410,6 +410,13 @@ describe('PiAiAdapter provider routing', () => {
     expect(server.paths).toEqual(['/chat/completions'])
   })
 
+  it('classifies the ladder reply cap as non-retryable INVALID_REQUEST', async () => {
+    const server = await mockServer([{ status: 502, body: JSON.stringify({ error: 'reply too large', cap: 8388608 }) }])
+    const ctx = await harness(server.url)
+    const result = await assemble(ctx, { model: 'deepseek-flash', messages: [] })
+    expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'INVALID_REQUEST' } })
+  })
+
   it('uses the resolved catalog context window for usage-based overflow detection', async () => {
     const model = getBuiltinModels('deepseek').find(candidate => candidate.id === 'deepseek-flash')
     if (model === undefined) throw new Error('deepseek-flash missing from pi-ai test catalog')
@@ -1139,4 +1146,54 @@ it('resolves the exact pi-ai image budget for screenshot coordinates', () => {
   expect(adapter.imageRequestTarget('deepseek', 'deepseek-flash', { ...IMAGE_REF, width: 1000, height: 1000 }))
     .toEqual({ width: 100, height: 100, maxBytes: 50_000 })
   expect(() => adapter.imageRequestTarget('missing', 'deepseek-flash', IMAGE_REF)).toThrow('does not own provider')
+})
+
+describe('NVIDIA key rotation', () => {
+  const model = 'nvidia/nemotron-3.5-lightning-30b-a3b'
+
+  it('rests a rejected key and answers on the next one', async () => {
+    vi.stubEnv('NVIDIA_API_KEY_1', 'bad-key')
+    vi.stubEnv('NVIDIA_API_KEY_2', 'good-key')
+    const server = await mockServer([
+      { status: 403, body: '{"status":403,"title":"Forbidden","detail":"Authorization failed"}' },
+      { events: textEvents },
+    ])
+    const adapter = adapterOf({
+      nvidia: {
+        api: 'openai-completions',
+        baseURL: server.url,
+        models: [{ id: model, name: model, contextWindow: 4096, maxTokens: 256 }],
+      },
+    })
+
+    const chunks: unknown[] = []
+    for await (const chunk of adapter.stream({ provider: 'nvidia', model, messages: [] })) chunks.push(chunk)
+
+    expect(server.headers.map(headers => headers['authorization'])).toEqual(['Bearer bad-key', 'Bearer good-key'])
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+  })
+
+  it('delivers the AUTH failure once every key is at rest', async () => {
+    for (const index of [1, 2, 3, 4, 5]) vi.stubEnv(`NVIDIA_API_KEY_${index}`, `bad-${index}`)
+    const server = await mockServer(Array.from({ length: 5 }, () => ({
+      status: 403,
+      body: '{"status":403,"title":"Forbidden","detail":"Authorization failed"}',
+    })))
+    const adapter = adapterOf({
+      nvidia: {
+        api: 'openai-completions',
+        baseURL: server.url,
+        models: [{ id: model, name: model, contextWindow: 4096, maxTokens: 256 }],
+      },
+    })
+
+    const chunks: unknown[] = []
+    for await (const chunk of adapter.stream({ provider: 'nvidia', model, messages: [] })) chunks.push(chunk)
+
+    expect(server.requests).toHaveLength(5)
+    expect(chunks.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: { kind: 'error', failure: { code: 'AUTH' } },
+    })
+  })
 })
